@@ -149,8 +149,199 @@ void errmsg(char *s) {
 	drawtext(32+9,"                     ",0);
 }*/
 
+//==========================================================================
+// FLASH SAVE SUPPORT  (FLASH512_V130: 64KB flash instead of 64KB SRAM)
+//==========================================================================
+// With FLASH_SAVE the save area is kept in a 64KB flash chip.  Reading it works
+// like SRAM (plain reads at 0x0E000000), but writing needs command sequences and
+// every 4KB sector must be erased before it is programmed.  So instead of writing
+// bytes straight into SRAM, the rest of this file calls:
+//   flash_sync_range()/flash_sync_entries()  save area (sram_copy -> flash)
+//   flash_write_window()                     8KB window at save_start
+// Only sectors whose contents really changed are erased/programmed.
+// If no flash chip answers (the emulator or cart gives plain SRAM) the same calls
+// fall back to direct writes, so the build still works on SRAM.
+// Set FLASH_SAVE to 0 to build the original SRAM-only version.
+#define FLASH_SAVE 1
+
+#if FLASH_SAVE
+// FLASH_DRIVER_BEGIN
+#define FLASH_SECTOR_SIZE 0x1000
+#define FLASH_ATMEL_PAGE  128
+#define FLASH_TIMEOUT     0x40000
+
+#define FLASH_T_UNKNOWN  (-1)
+#define FLASH_T_GENERIC  0		//4KB sector erase + byte program (Panasonic, Macronix, SST, ...)
+#define FLASH_T_ATMEL    1		//128 byte page program, no erase (Atmel AT29LV512)
+#define FLASH_T_SRAM     2		//no flash chip: plain SRAM
+
+#ifndef FL_RD
+#define FL_RD(a)    (*(vu8*)(0x0E000000 + (a)))
+#define FL_WR(a,v)  (*(vu8*)(0x0E000000 + (a)) = (u8)(v))
+#endif
+#ifndef FL_SET_WAITSTATE
+#define FL_SET_WAITSTATE()  (*(vu16*)0x4000204 = (u16)((*(vu16*)0x4000204 & ~3) | 3))	//SRAM/flash wait: 8 cycles
+#endif
+
+//the emulator/flashcart looks for this text in the ROM to know the save type
+__attribute__((used)) const char flash_signature[] = "FLASH512_V130";
+
+static int flash_type = FLASH_T_UNKNOWN;
+
+static void flash_cmd(u8 c)
+{
+	FL_WR(0x5555, 0xAA);
+	FL_WR(0x2AAA, 0x55);
+	FL_WR(0x5555, c);
+}
+
+//wait until the chip returns the final value (twice in a row, to skip toggle bits)
+static int flash_wait(u32 addr, u8 value)
+{
+	u32 t;
+	for (t = 0; t < FLASH_TIMEOUT; t++)
+	{
+		if (FL_RD(addr) == value && FL_RD(addr) == value)
+			return 1;
+	}
+	return 0;
+}
+
+static void flash_detect(void)
+{
+	u8 o1, o2, mfr, dev;
+	if (flash_type != FLASH_T_UNKNOWN)
+		return;
+	if (flash_signature[0] != 'F')	//(also keeps the signature linked in)
+	{
+		flash_type = FLASH_T_SRAM;
+		return;
+	}
+	FL_SET_WAITSTATE();
+	o1 = FL_RD(0x5555);
+	o2 = FL_RD(0x2AAA);
+	flash_cmd(0x90);				//enter chip ID mode
+	mfr = FL_RD(0);
+	dev = FL_RD(1);
+	if (FL_RD(0x5555) == 0x90 && FL_RD(0x2AAA) == 0x55)
+	{
+		//the bytes we just wrote are still there => plain SRAM, not flash. Undo it.
+		FL_WR(0x5555, o1);
+		FL_WR(0x2AAA, o2);
+		flash_type = FLASH_T_SRAM;
+		return;
+	}
+	flash_cmd(0xF0);				//leave ID mode
+	flash_type = (mfr == 0x1F && dev == 0x3D) ? FLASH_T_ATMEL : FLASH_T_GENERIC;
+}
+
+//src == NULL means "all 0xFF" (erased)
+static int flash_sector_matches(u32 base, const u8 *src)
+{
+	u32 i;
+	for (i = 0; i < FLASH_SECTOR_SIZE; i++)
+	{
+		if (FL_RD(base + i) != (src ? src[i] : 0xFF))
+			return 0;
+	}
+	return 1;
+}
+
+static int flash_prog_sector(u32 base, const u8 *src)
+{
+	u32 i;
+	u8 v;
+	if (flash_type == FLASH_T_SRAM)
+	{
+		for (i = 0; i < FLASH_SECTOR_SIZE; i++)
+			FL_WR(base + i, src ? src[i] : 0xFF);
+		return 1;
+	}
+	if (flash_type == FLASH_T_ATMEL)
+	{
+		u32 p;
+		for (p = 0; p < FLASH_SECTOR_SIZE; p += FLASH_ATMEL_PAGE)
+		{
+			flash_cmd(0xA0);
+			for (i = 0; i < FLASH_ATMEL_PAGE; i++)
+				FL_WR(base + p + i, src ? src[p + i] : 0xFF);
+			v = src ? src[p + FLASH_ATMEL_PAGE - 1] : 0xFF;
+			if (!flash_wait(base + p + FLASH_ATMEL_PAGE - 1, v))
+				return 0;
+		}
+		return 1;
+	}
+	//generic chip: erase the 4KB sector, then program every byte that is not 0xFF
+	FL_WR(0x5555, 0xAA);
+	FL_WR(0x2AAA, 0x55);
+	FL_WR(0x5555, 0x80);
+	FL_WR(0x5555, 0xAA);
+	FL_WR(0x2AAA, 0x55);
+	FL_WR(base, 0x30);
+	if (!flash_wait(base, 0xFF))
+		return 0;
+	for (i = 0; i < FLASH_SECTOR_SIZE; i++)
+	{
+		v = src ? src[i] : 0xFF;
+		if (v != 0xFF)
+		{
+			flash_cmd(0xA0);
+			FL_WR(base + i, v);
+			if (!flash_wait(base + i, v))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+//make one 4KB sector equal to src (or erased if src is NULL); does nothing if it already is
+static void flash_write_sector(u32 base, const u8 *src)
+{
+	int tries;
+	flash_detect();
+	if (flash_sector_matches(base, src))
+		return;
+	for (tries = 0; tries < 3; tries++)
+	{
+		if (flash_prog_sector(base, src) && flash_sector_matches(base, src))
+			return;
+		if (flash_type != FLASH_T_SRAM)
+			flash_cmd(0xF0);		//reset the chip and try again
+	}
+}
+
+//save area: write the sectors that overlap sram_copy[offset .. offset+len) to flash
+static void flash_sync_range(u32 offset, u32 len)
+{
+	u32 base;
+	if (sram_copy == NULL || len == 0)
+		return;
+	for (base = offset & ~(u32)(FLASH_SECTOR_SIZE - 1); base < offset + len && base < save_start; base += FLASH_SECTOR_SIZE)
+		flash_write_sector(base, sram_copy + base);
+}
+
+static void flash_sync_entries(void)
+{
+	flash_sync_range(0, save_start);
+}
+
+//the 8KB window at save_start (the GB cart RAM of the current game); src == NULL erases it
+static void flash_write_window(const u8 *src)
+{
+	flash_write_sector(save_start, src);
+	flash_write_sector(save_start + FLASH_SECTOR_SIZE, src ? src + FLASH_SECTOR_SIZE : NULL);
+}
+// FLASH_DRIVER_END
+#define SRAM_WINDOW_WRITE(src)  flash_write_window(src)
+#else
+#define SRAM_WINDOW_WRITE(src)  bytecopy(MEM_SRAM + save_start, (src), 0x2000)
+#endif
+
 void flush_end_sram()
 {
+#if FLASH_SAVE
+	flash_write_window(NULL);	//erase the 8KB window (flash can't be cleared byte by byte)
+#else
 	u8* sram=MEM_SRAM;
 	int i;
 	int save_end = save_start + 0x2000;
@@ -158,6 +349,7 @@ void flush_end_sram()
 	{
 		sram[i]=0;
 	}
+#endif
 }
 
 
@@ -169,6 +361,14 @@ void probe_sram_size()
 	u32 val2;
 	u32 newval2;
 	
+#if FLASH_SAVE
+	flash_detect();
+	if (flash_type != FLASH_T_SRAM)
+	{
+		save_start = SAVE_START_64K;	//a flash chip is always 64KB, no need to probe
+		return;
+	}
+#endif
 	val1 = sram[0]+(sram[1]<<8)+(sram[2]<<16)+(sram[3]<<24);
 	val2 = sram2[0]+(sram2[1]<<8)+(sram2[2]<<16)+(sram2[3]<<24);
 	
@@ -181,7 +381,7 @@ void probe_sram_size()
 			//value has changed => 32k save is mirrored
 			if (newval2 != val2)
 			{
-				save_start = SAVE_START_64K;
+				save_start = SAVE_START_32K;
 			}
 			else
 			{
@@ -195,7 +395,7 @@ void probe_sram_size()
 			sram[0] ^= 0xFF;
 			if (sram2[0] == sram[0])
 			{
-				save_start = SAVE_START_64K;
+				save_start = SAVE_START_32K;
 			}
 			else
 			{
@@ -435,8 +635,13 @@ int updatestates(int index,int erase,int type)
 	terminator[1] = 0xFFFFFFFF;
 	
 	totalstatesize = newSaveEnd - sram_copy;
+#if FLASH_SAVE
+	memset8(sram_copy + totalstatesize + 8, 0xFF, save_start - (totalstatesize + 8));	//unused area = erased flash
+	flash_sync_entries();
+#else
 	bytecopy(MEM_SRAM, sram_copy, totalstatesize + 8);
 	memset8(MEM_SRAM + totalstatesize + 8, 0, save_start - (totalstatesize + 8));
+#endif
 	return 1;
 	/*
 	
@@ -1089,7 +1294,7 @@ restart:
 	if (called_from==1 && chk==sram_owner)
 	{
 		//copy XGB_SRAM to MEM_SRAM, because some instructions (push) don't properly modify GBA SRAM
-		bytecopy(MEM_SRAM+save_start,XGB_SRAM,0x2000);
+		SRAM_WINDOW_WRITE(XGB_SRAM);
 	}
 	
 	if(i>=0 && cfg->sram_checksum)	//SRAM is occupied?
@@ -1273,7 +1478,7 @@ int get_saved_sram(void)
 		else
 		{
 			//otherwise, use the sram saving system
-			bytecopy(MEM_SRAM+save_start,XGB_SRAM,0x2000);
+			SRAM_WINDOW_WRITE(XGB_SRAM);
 			register_sram_owner();//register new sram owner
 		}
 		return retval;
@@ -1313,7 +1518,7 @@ void setup_sram_after_loadstate() {
 		if (g_sramsize < 3)
 		{
 			//For 8KB size or less:
-			bytecopy(MEM_SRAM+save_start,XGB_SRAM,0x2000);		//copy gb sram to real sram
+			SRAM_WINDOW_WRITE(XGB_SRAM);		//copy gb sram to real sram
 		}
 		else
 		{
@@ -1434,7 +1639,11 @@ void writeconfig()
 	if(i<0) {	//create new config
 		updatestates(0,0,CONFIGSAVE);
 	} else {		//config already exists, update sram directly (faster)
+#if FLASH_SAVE
+		flash_sync_range((u8*)cfg-sram_copy,sizeof(configdata));
+#else
 		bytecopy((u8*)cfg-sram_copy+MEM_SRAM,(u8*)cfg,sizeof(configdata));
+#endif
 	}
 	
 	compressed_save = NULL;

@@ -345,9 +345,12 @@ loadcart: @called from C:  r0=rom number, r1=emuflags
 	beq dont_use_true_sram
 	tst r3,#0x08000000
 	beq dont_use_true_sram
-	ldrb_ r0,sramsize
-	cmp r0,#3
-	ldrne r1,=sram_W2
+@	FLASH SAVE: games keep their SRAM only in XGB_SRAM (sram_W). Writing straight
+@	through to the GBA SRAM (sram_W2) is impossible on flash; the save is copied
+@	to the cart when the menu opens or when the game is left (backup_gb_sram).
+@	ldrb_ r0,sramsize
+@	cmp r0,#3
+@	ldrne r1,=sram_W2
 dont_use_true_sram:
 	str_ r1,sramwptr
 	
