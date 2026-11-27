@@ -1,0 +1,30 @@
+name: Compilar Jagoomba
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Compilar GBA
+        run: |
+          make || true
+          mv build/font.lz77.o build/font.o || mv font.lz77.o font.o || true
+          mv build/fontpal.bin.o build/fontpal.o || mv fontpal.bin.o fontpal.o || true
+          make
+
+      - name: Guardar archivo final
+        uses: actions/upload-artifact@v4
+        with:
+          name: jagoombacolor-mod
+          path: "**/*.gba"
+          
