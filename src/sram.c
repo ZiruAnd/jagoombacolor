@@ -181,7 +181,7 @@ void probe_sram_size()
 			//value has changed => 32k save is mirrored
 			if (newval2 != val2)
 			{
-				save_start = SAVE_START_32K;
+				save_start = SAVE_START_64K;
 			}
 			else
 			{
@@ -195,7 +195,7 @@ void probe_sram_size()
 			sram[0] ^= 0xFF;
 			if (sram2[0] == sram[0])
 			{
-				save_start = SAVE_START_32K;
+				save_start = SAVE_START_64K;
 			}
 			else
 			{
