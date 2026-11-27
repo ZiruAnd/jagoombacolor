@@ -17,9 +17,10 @@ jobs:
 
       - name: Compilar GBA
         run: |
+          cp Makefile makefile
           make || true
-          mv build/font.lz77.o build/font.o || mv font.lz77.o font.o || true
-          mv build/fontpal.bin.o build/fontpal.o || mv fontpal.bin.o fontpal.o || true
+          find . -name "font.lz77.o" -exec sh -c 'mv "$1" "${1%font.lz77.o}font.o"' _ {} \;
+          find . -name "fontpal.bin.o" -exec sh -c 'mv "$1" "${1%fontpal.bin.o}fontpal.o"' _ {} \;
           make
 
       - name: Guardar archivo final
