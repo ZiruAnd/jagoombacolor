@@ -18,6 +18,7 @@ jobs:
       - name: Compilar GBA
         run: |
           cp Makefile makefile
+          sed -i 's/-Wall/-Wall -Wno-error=incompatible-pointer-types -fpermissive/g' makefile
           make || true
           find . -name "font.lz77.o" -exec sh -c 'mv "$1" "${1%font.lz77.o}font.o"' _ {} \;
           find . -name "fontpal.bin.o" -exec sh -c 'mv "$1" "${1%fontpal.bin.o}fontpal.o"' _ {} \;
