@@ -1,5 +1,5 @@
 #include "includes.h"
-
+const char __attribute__((used, aligned(4))) save_type_id[] = "SRAM_F_V103";
 //#define UI_TILEMAP_NUMBER 30
 //#define SCREENBASE (u16*)(MEM_VRAM+UI_TILEMAP_NUMBER*2048)
 //#define FONT_MEM (u16*)(MEM_VRAM+0x4000)
